@@ -30,6 +30,20 @@ class QuickBooks(object):
     invoice_link = False
     use_decimal = False
 
+    # The refresh token currently issued for this connection. Intuit rotates
+    # this value roughly every 24 hours and the previous value stops working
+    # the moment it does, so it is kept up to date after every token response
+    # rather than treated as static configuration.
+    refresh_token = None
+    access_token = None
+
+    # Called with the token payload after every token response so the caller
+    # can persist the current refresh token. See README, "Storing tokens".
+    refresh_token_callback = None
+
+    # Refresh the access token and retry once when the API answers 401.
+    auto_refresh = True
+
     sandbox_api_url_v3 = "https://sandbox-quickbooks.api.intuit.com/v3"
     api_url_v3 = "https://quickbooks.api.intuit.com/v3"
     current_user_url = "https://appcenter.intuit.com/api/v1/user/current"
@@ -62,6 +76,12 @@ class QuickBooks(object):
         if 'refresh_token' in kwargs:
             instance.refresh_token = kwargs['refresh_token']
 
+        if 'refresh_token_callback' in kwargs:
+            instance.refresh_token_callback = kwargs['refresh_token_callback']
+
+        if 'auto_refresh' in kwargs:
+            instance.auto_refresh = kwargs['auto_refresh']
+
         if 'auth_client' in kwargs:
             instance.auth_client = kwargs['auth_client']
 
@@ -70,8 +90,7 @@ class QuickBooks(object):
             else:
                 instance.sandbox = False
 
-            refresh_token = instance._start_session()
-            instance.refresh_token = refresh_token
+            instance._start_session()
 
         if 'company_id' in kwargs:
             instance.company_id = kwargs['company_id']
@@ -101,18 +120,101 @@ class QuickBooks(object):
         return instance
 
     def _start_session(self):
+        """Prepare the HTTP session, getting an access token if there isn't one.
+
+        Returns the refresh token this client will use from here on: the most
+        recent one the token service issued, or the caller's if no token call
+        was needed. Never None, and never an older value than either.
+        """
         if self.auth_client.access_token is None:
-            self.auth_client.refresh(refresh_token=self.refresh_token)
+            self.refresh_access_token()
+        else:
+            # An access token was supplied, so no token call is needed. Read
+            # whatever the auth client holds without discarding what we were
+            # given: it may have no refresh token at all.
+            self._store_tokens(notify=False)
 
-        self.session = OAuth2Session(
-            self.auth_client.client_id,
-            token={
-                'access_token': self.auth_client.access_token,
-                'refresh_token': self.auth_client.refresh_token,
-            }
-        )
+        self.session = OAuth2Session(self.auth_client.client_id, token=self._session_token())
 
-        return self.auth_client.refresh_token
+        return self.refresh_token
+
+    def refresh_access_token(self):
+        """Get a new access token, keeping the refresh token current.
+
+        Intuit hands back a refresh token with every token response. Most of the
+        time it is the value that was sent; roughly 24 hours after a value is
+        issued the service rotates it, and from that moment the previous value
+        is rejected with "Incorrect or invalid refresh token". The replacement
+        appears in that one response and nowhere else, so it is captured here
+        and passed to ``refresh_token_callback`` for the caller to persist.
+        """
+        presented = self.refresh_token or getattr(self.auth_client, 'refresh_token', None)
+
+        if not presented:
+            raise exceptions.QuickbooksException(
+                'No refresh token available. Pass refresh_token to QuickBooks() '
+                '(or to AuthClient()) with the value stored for this company.',
+                10000)
+
+        self.auth_client.refresh(refresh_token=presented)
+        self._store_tokens(presented=presented)
+
+        if self.session is not None:
+            self.session.token = self._session_token()
+
+        return self.refresh_token
+
+    def _store_tokens(self, presented=None, notify=True):
+        """Take the tokens off the auth client and tell the caller about them."""
+        issued = getattr(self.auth_client, 'refresh_token', None)
+
+        # Only ever move forward: a token response always carries a refresh
+        # token, but an auth client that has not made one yet carries None.
+        if issued:
+            self.refresh_token = issued
+
+        if self.auth_client.access_token:
+            self.access_token = self.auth_client.access_token
+
+        if notify and self.refresh_token_callback is not None:
+            self.refresh_token_callback({
+                'refresh_token': self.refresh_token,
+                'access_token': self.access_token,
+                'expires_in': getattr(self.auth_client, 'expires_in', None),
+                'x_refresh_token_expires_in': getattr(
+                    self.auth_client, 'x_refresh_token_expires_in', None),
+                'realm_id': getattr(self.auth_client, 'realm_id', None),
+                'rotated': bool(presented and issued and issued != presented),
+            })
+
+    def _session_token(self):
+        return {
+            'access_token': self.access_token,
+            'refresh_token': self.refresh_token,
+        }
+
+    def _refresh_and_retry(self, request_type, url, headers, params, data):
+        """Answer to a 401: get a new access token and send the request again.
+
+        Returns None when refreshing is not possible or did not help.
+        """
+        if self.auth_client is None or not self.auto_refresh:
+            return None
+
+        try:
+            self.refresh_access_token()
+        except exceptions.QuickbooksException:
+            return None
+        except Exception as error:
+            # The refresh token is gone as far as the service is concerned --
+            # the connection has to be authorized again.
+            raise exceptions.AuthorizationException(
+                'Failed to refresh the access token. The connection must be '
+                'authorized again.', error_code=httplib.UNAUTHORIZED,
+                detail=str(error))
+
+        return self.process_request(
+            request_type, url, headers=headers, params=params, data=data)
 
     def _drop(self):
         QuickBooks.__instance = None
@@ -218,6 +320,14 @@ class QuickBooks(object):
             request_body = str(request_body)
 
         req = self.process_request(request_type, url, headers=headers, params=params, data=request_body)
+
+        if req.status_code == httplib.UNAUTHORIZED:
+            # Access tokens last an hour. Get a fresh one and send the request
+            # once more before giving up on the connection.
+            retried = self._refresh_and_retry(
+                request_type, url, headers, params, request_body)
+            if retried is not None:
+                req = retried
 
         if req.status_code == httplib.UNAUTHORIZED:
             raise exceptions.AuthorizationException(
@@ -362,6 +472,11 @@ class QuickBooks(object):
         }
 
         response = self.process_request("GET", url, headers=headers)
+
+        if response.status_code == httplib.UNAUTHORIZED:
+            retried = self._refresh_and_retry("GET", url, headers, "", "")
+            if retried is not None:
+                response = retried
 
         if response.status_code != httplib.OK:
 
